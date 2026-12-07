@@ -49,6 +49,7 @@ jobs:
     - name: Run testcases
       run: |
         go test -v -coverprofile="coverage.txt" -covermode=atomic ./...
+        go -C cmd test -v ./...
         cd cl; go test -tags=genjs -v .
 
     - name: Codecov
@@ -97,8 +98,8 @@ jobs:
             exit 1
           fi
           ./all.bash
-          if [ -n "$(xgo fmt -t ./... | grep -v _nofmt | grep -v _testexpr)" ]; then
+          if [ -n "$(xgo fmt -t ./... 2>&1 | grep -v _nofmt | grep -v _testexpr)" ]; then
             echo "Some XGo files are not properly formatted. Please run 'xgo fmt ./...'"
-            xgo fmt -t ./... | grep -v _nofmt | grep -v _testexpr
+            xgo fmt -t ./... 2>&1 | grep -v _nofmt | grep -v _testexpr
             exit 1
           fi
