@@ -36,7 +36,8 @@ The historical forms `//gop:class`, `gop.mod`, and the `gop` version directive r
 
 Use `github.com/goplus/mod` for module discovery and parsing. Its lax parser ignores unknown directives. Tools that
 rewrite module files must preserve class annotations and metadata they do not interpret. XGo's
-[tidy integration](../tool/tidy.go) retains class framework dependencies.
+[tidy integration](../tool/tidy.go) retains class framework dependencies and targets the module containing the requested
+directory. In workspace mode, that module must be listed in `go.work`. Set `GOWORK=off` to tidy it independently.
 
 See [go.mod extensions](go.mod.md) and [gox.mod](gox.mod.md).
 

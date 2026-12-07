@@ -65,7 +65,7 @@ func New() Watcher {
 
 func (p Watcher) Run(root string, fc FSChanged, ignore Ignore) error {
 	go p.watchLoop(root, fc, ignore)
-	return watchRecursive(p.w, root)
+	return watchRecursive(p.w.Add, root, root, ignore)
 }
 
 func (p Watcher) watchLoop(root string, fc FSChanged, ignore Ignore) {
@@ -81,7 +81,7 @@ func (p Watcher) watchLoop(root string, fc FSChanged, ignore Ignore) {
 			if debugEvent {
 				log.Println("==> event:", event)
 			}
-			if (event.Op & fsnotify.Remove) != 0 {
+			if (event.Op & (fsnotify.Remove | fsnotify.Rename)) != 0 {
 				e := p.w.Remove(event.Name)
 				name, err := filepath.Rel(root, event.Name)
 				if err != nil {
@@ -107,7 +107,9 @@ func (p Watcher) watchLoop(root string, fc FSChanged, ignore Ignore) {
 					continue
 				} else if isDir {
 					if (event.Op & fsnotify.Create) != 0 {
-						watchRecursive(p.w, event.Name)
+						if err := watchRecursive(p.w.Add, root, event.Name, ignore); err != nil {
+							log.Println("[ERROR] fsnotify watch:", err)
+						}
 						fc.DirAdded(name)
 					}
 				} else {
@@ -131,19 +133,30 @@ func (p *Watcher) Close() error {
 	return nil
 }
 
-func watchRecursive(w *fsnotify.Watcher, path string) error {
-	err := filepath.WalkDir(path, func(walkPath string, d fs.DirEntry, err error) error {
-		if err != nil {
+// watchRecursive registers dir and its accessible descendants using paths relative to root for filtering.
+func watchRecursive(add func(string) error, root, dir string, ignore Ignore) error {
+	return filepath.WalkDir(dir, func(entry string, d fs.DirEntry, err error) error {
+		if err == nil {
+			if !d.IsDir() {
+				return nil
+			}
+			if ignore != nil && entry != dir {
+				rel, err := filepath.Rel(root, entry)
+				if err != nil {
+					return err
+				}
+				if ignore(filepath.ToSlash(rel), true) {
+					return filepath.SkipDir
+				}
+			}
+			err = add(entry)
+		}
+		if err == nil || entry == dir {
 			return err
 		}
-		if d.IsDir() {
-			if err = w.Add(walkPath); err != nil {
-				return err
-			}
-		}
-		return nil
+		log.Printf("[ERROR] fsnotify watch %s: %v", entry, err)
+		return filepath.SkipDir
 	})
-	return err
 }
 
 func isDir(name string) bool {

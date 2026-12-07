@@ -66,7 +66,9 @@ func runCmd(cmd *base.Command, args []string) {
 	root, _ := filepath.Abs(args[0])
 	log.Println("Watch", root)
 	w := watcher.New(root)
-	go w.Run()
+	if err := w.Run(); err != nil {
+		log.Fatalln("watch:", err)
+	}
 	for {
 		dir := w.Fetch(true)
 		log.Println("GenGo", dir)

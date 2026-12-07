@@ -17,10 +17,14 @@
 package tool
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/goplus/mod"
+	"github.com/goplus/xgo/x/xgoenv"
 )
 
 func writeGoMod(t *testing.T, dir, body string) {
@@ -155,5 +159,76 @@ require github.com/goplus/yap v0.8.1 //gop:class
 func TestKeepClassfileRequiresEmpty(t *testing.T) {
 	if err := keepClassfileRequires(t.TempDir(), nil); err != nil {
 		t.Fatal("keepClassfileRequires(nil):", err)
+	}
+}
+
+func TestTidy(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		use  string
+		off  bool
+	}{
+		{name: "WorkspaceMember", use: "app"},
+		{name: "WorkspaceNonMember", use: "other"},
+		{name: "StandaloneModule", use: "other", off: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			modDir := filepath.Join(workspace, "app")
+			pkgDir := filepath.Join(modDir, "nested")
+			libDir := filepath.Join(modDir, "lib")
+			for _, dir := range []string{pkgDir, libDir, filepath.Join(workspace, tt.use)} {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.use == "other" {
+				writeGoMod(t, filepath.Join(workspace, "other"), "module example.org/other\n\ngo 1.26.0\n")
+			}
+			workFile := filepath.Join(workspace, "go.work")
+			work := "go 1.26.0\n\nuse ./" + tt.use + "\n"
+			if err := os.WriteFile(workFile, []byte(work), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if tt.off {
+				workFile = "off"
+			}
+			t.Setenv("GOWORK", workFile)
+			writeGoMod(t, modDir, "module example.org/app\n\ngo 1.26.0\n")
+			if err := os.WriteFile(filepath.Join(libDir, "lib.go"), []byte("package lib\n\nconst Value = 42\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			source := `package nested
+
+import "example.org/app/lib"
+
+const Answer = lib.Value
+`
+			if err := os.WriteFile(filepath.Join(pkgDir, "answer.xgo"), []byte(source), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			err := Tidy(pkgDir, &xgoenv.XGo{})
+			generated := filepath.Join(pkgDir, autoGenFile)
+			if tt.use == "other" && !tt.off {
+				if !errors.Is(err, mod.ErrDirNotInWorkspace) || !strings.Contains(err.Error(), "GOWORK=off") {
+					t.Fatalf("Tidy: got %v, want workspace membership error with GOWORK hint", err)
+				}
+				if _, err := os.Stat(generated); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("stat generated file: got %v, want %v", err, os.ErrNotExist)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("Tidy:", err)
+			}
+			data, err := os.ReadFile(generated)
+			if err != nil {
+				t.Fatal("read generated source:", err)
+			}
+			if !strings.Contains(string(data), "const Answer = lib.Value") {
+				t.Fatalf("generated source does not include Answer:\n%s", data)
+			}
+		})
 	}
 }
