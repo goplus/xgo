@@ -17,33 +17,17 @@
 package watcher
 
 import (
+	"errors"
 	"io/fs"
 	"log"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/goplus/mod"
 	"github.com/goplus/mod/goxmod"
-	"golang.org/x/mod/modfile"
 )
-
-// -----------------------------------------------------------------------------------------
-
-type module struct {
-	exts []string
-}
-
-func (p *module) ignore(fname string) bool {
-	ext := path.Ext(fname)
-	for _, v := range p.exts {
-		if ext == v {
-			return false
-		}
-	}
-	return true
-}
 
 // -----------------------------------------------------------------------------------------
 
@@ -51,80 +35,83 @@ type none struct{}
 
 type Changes struct {
 	changed map[string]none
-	mods    map[string]*module
 	mutex   sync.Mutex
 	cond    sync.Cond
+
+	workspaceMu sync.Mutex
+	workspaces  map[string]*mod.Workspace
 
 	root string
 }
 
 func NewChanges(root string) *Changes {
-	changed := make(map[string]none)
-	mods := make(map[string]*module)
 	root, _ = filepath.Abs(root)
-	c := &Changes{changed: changed, mods: mods, root: root + "/"}
+	c := &Changes{
+		changed:    make(map[string]none),
+		workspaces: make(map[string]*mod.Workspace),
+		root:       root + "/",
+	}
 	c.cond.L = &c.mutex
 	return c
 }
 
-func (p *Changes) doLookupMod(name string) *module {
-	mod, ok := p.mods[name]
-	if !ok {
-		mod = new(module)
-		mod.exts = make([]string, 0, 8)
-		for _, ext := range classExts(p.root + name) {
-			mod.exts = append(mod.exts, ext)
-		}
-		mod.exts = append(mod.exts, ".xgo", ".gop", ".go", ".gox")
-		p.mods[name] = mod
-		if debugMod {
-			log.Println("Mod:", name, "Exts:", mod.exts)
-		}
+// hasClass reports whether the compiler recognizes ext in dir.
+func (p *Changes) hasClass(dir, ext string) bool {
+	gowork, gomod, err := mod.Discover(dir)
+	if errors.Is(err, mod.ErrNoModule) {
+		_, ok := goxmod.DefaultClasses().LookupClass(ext)
+		return ok
 	}
-	return mod
-}
-
-// classExts returns the classfile extensions declared by the module rooted at
-// dir (through its gox.mod, legacy gop.mod, or //xgo:class requires). It is a
-// best-effort read: a directory with no module, or an unreadable one, yields no
-// extra extensions.
-func classExts(dir string) []string {
-	gomodData, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
-		return nil
+		return false
 	}
-	gomod, err := modfile.Parse("go.mod", gomodData, nil)
+	file, load := gomod, mod.LoadGoMod
+	if gowork != "" {
+		file, load = gowork, mod.LoadGoWork
+	}
+	w, err := p.loadWorkspace(file, load)
 	if err != nil {
-		return nil
+		return false
 	}
-	gox, err := goxmod.LoadModfile(gomod, filepath.Join(dir, "gox.mod"))
+	classes, err := w.Classes(dir)
 	if err != nil {
-		return nil
-	}
-	var exts []string
-	for _, c := range gox.Projects {
-		exts = append(exts, c.Ext)
-		for _, w := range c.Works {
-			if w.Ext != c.Ext {
-				exts = append(exts, w.Ext)
+		if !errors.Is(err, mod.ErrDirNotInWorkspace) {
+			// Classes caches errors. Reload this workspace on the next lookup.
+			p.workspaceMu.Lock()
+			if p.workspaces[file] == w {
+				delete(p.workspaces, file)
 			}
+			p.workspaceMu.Unlock()
 		}
+		return false
 	}
-	return exts
+	_, ok := classes.LookupClass(ext)
+	return ok
 }
 
-func (p *Changes) lookupMod(name string) *module {
-	name = strings.TrimSuffix(name, "/")
-	p.mutex.Lock()
-	mod := p.doLookupMod(name)
-	p.mutex.Unlock()
-	return mod
+// loadWorkspace reuses the compiler workspace for a go.mod or go.work file.
+func (p *Changes) loadWorkspace(file string, load func(string) (*mod.Workspace, error)) (*mod.Workspace, error) {
+	p.workspaceMu.Lock()
+	defer p.workspaceMu.Unlock()
+	if w := p.workspaces[file]; w != nil {
+		return w, nil
+	}
+	w, err := load(file)
+	if err != nil {
+		return nil, err
+	}
+	p.workspaces[file] = w
+	if debugMod {
+		log.Println("Mod:", file)
+	}
+	return w, nil
 }
 
-func (p *Changes) deleteMod(dir string) {
-	p.mutex.Lock()
-	delete(p.mods, dir)
-	p.mutex.Unlock()
+// clearWorkspaces discards cached class and dependency metadata.
+func (p *Changes) clearWorkspaces() {
+	p.workspaceMu.Lock()
+	clear(p.workspaces)
+	p.workspaceMu.Unlock()
 }
 
 func (p *Changes) Fetch(fullPath bool) (dir string) {
@@ -144,14 +131,36 @@ func (p *Changes) Fetch(fullPath bool) (dir string) {
 }
 
 func (p *Changes) Ignore(name string, isDir bool) bool {
+	for part := range strings.SplitSeq(name, "/") {
+		if strings.HasPrefix(part, "_") {
+			return true
+		}
+	}
+	if isDir {
+		return false
+	}
 	dir, fname := path.Split(name)
-	if strings.HasPrefix(fname, "_") {
+	if isHiddenTemp(fname) || isAutogen(fname) {
 		return true
 	}
-	return !isDir && (isHiddenTemp(fname) || isAutogen(fname) || p.lookupMod(dir).ignore(fname))
+	if isModuleFile(fname) {
+		return false
+	}
+	ext := path.Ext(fname)
+	switch ext {
+	case ".xgo", ".gop", ".go", ".gox":
+		return false
+	case "":
+		return true
+	}
+	return !p.hasClass(p.root+dir, ext)
 }
 
 func (p *Changes) FileChanged(name string) {
+	if isModuleFile(path.Base(name)) {
+		p.clearWorkspaces()
+		return
+	}
 	dir := path.Dir(name)
 	p.mutex.Lock()
 	n := len(p.changed)
@@ -164,25 +173,45 @@ func (p *Changes) FileChanged(name string) {
 
 func (p *Changes) EntryDeleted(name string, isDir bool) {
 	if isDir {
-		p.deleteMod(name)
+		p.clearWorkspaces()
 	} else {
 		p.FileChanged(name)
 	}
 }
 
+// DirAdded queues packages from a newly added directory using workspace-relative paths.
 func (p *Changes) DirAdded(name string) {
 	dir := p.root + name
 	filepath.WalkDir(dir, func(entry string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			log.Println("[ERROR] watcher scan:", err)
+			return nil
+		}
+		rel, err := filepath.Rel(p.root, entry)
+		if err != nil {
 			return err
 		}
-		entry, _ = filepath.Rel(dir, entry)
-		entry = filepath.ToSlash(entry)
-		if !p.Ignore(entry, false) {
-			p.FileChanged(entry)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if p.Ignore(rel, true) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !p.Ignore(rel, false) {
+			p.FileChanged(rel)
 		}
 		return nil
 	})
+}
+
+// isModuleFile reports whether a change to name can invalidate workspace metadata.
+func isModuleFile(name string) bool {
+	switch name {
+	case "go.mod", "go.work", "gox.mod", "gop.mod":
+		return true
+	}
+	return false
 }
 
 // pattern: xgo_autogen*.go

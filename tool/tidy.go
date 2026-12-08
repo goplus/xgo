@@ -17,6 +17,7 @@
 package tool
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,17 +29,28 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
+// Tidy generates Go files and tidies the Go module that contains dir.
 func Tidy(dir string, xgo *xgoenv.XGo) (err error) {
+	gomod, err := (mod.Finder{}).FindGoMod(dir)
+	if err != nil {
+		if errors.Is(err, mod.ErrNoModule) {
+			return errors.NewWith(ErrNotFound, `no go.mod found`, -2, "tool.Tidy", dir)
+		}
+		return
+	}
+	modRoot := filepath.Dir(gomod)
 	w, err := mod.LoadFromDir(dir)
 	if err != nil {
 		return
 	}
-	if w.IsDefault() {
-		return errors.NewWith(ErrNotFound, `no go.mod found`, -2, "tool.Tidy", dir)
+	if w.File != nil {
+		if _, err := w.Classes(modRoot); err != nil {
+			if errors.Is(err, mod.ErrDirNotInWorkspace) {
+				return fmt.Errorf("%w (run with GOWORK=off to tidy this module)", err)
+			}
+			return err
+		}
 	}
-
-	modRoot := w.Dir
-	gomod := filepath.Join(modRoot, "go.mod")
 
 	// Remember the classfile dependencies (declared via `//gop:class` or
 	// `//xgo:class` require directives) before running `go mod tidy`. The native
