@@ -19,6 +19,7 @@ package gopfmt
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -47,7 +48,7 @@ var Cmd = &base.Command{
 
 var (
 	flag        = &Cmd.Flag
-	flagTest    = flag.Bool("t", false, "test if XGo files are formatted or not")
+	flagTest    = flag.Bool("t", false, "check whether formatting or requested migration is needed")
 	flagNotExec = flag.Bool("n", false, "prints commands that would be executed")
 	flagMoveGo  = flag.Bool("mvgo", false, "move .go files to .xgo files (only available in `--smart` mode)")
 	flagSmart   = flag.Bool("smart", false, "convert Go code style into XGo style")
@@ -92,7 +93,7 @@ func xgofmt(path string, classInfo xgoparser.ClassInfoFunc, smart, mvgo bool) (e
 	if err != nil {
 		return
 	}
-	if bytes.Equal(src, target) {
+	if !mvgo && bytes.Equal(src, target) {
 		return
 	}
 	fmt.Println(path)
@@ -101,32 +102,51 @@ func xgofmt(path string, classInfo xgoparser.ClassInfoFunc, smart, mvgo bool) (e
 		return nil
 	}
 	if mvgo {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
 		newPath := strings.TrimSuffix(path, ".go") + ".xgo"
-		if err = os.WriteFile(newPath, target, 0666); err != nil {
-			return
+		f, err := os.OpenFile(newPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return fmt.Errorf("move %s: %w", path, err)
+		}
+		if err := writeAndClose(f, target, info.Mode().Perm()); err != nil {
+			return errors.Join(err, os.Remove(newPath))
 		}
 		return os.Remove(path)
 	}
-	return writeFileWithBackup(path, target)
+	return writeFormattedFile(path, target)
 }
 
-func writeFileWithBackup(path string, target []byte) (err error) {
-	dir, file := filepath.Split(path)
-	f, err := os.CreateTemp(dir, file)
+// writeFormattedFile replaces the original after writing and closing its replacement.
+func writeFormattedFile(path string, target []byte) error {
+	info, err := os.Stat(path)
 	if err != nil {
-		return
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path))
+	if err != nil {
+		return err
 	}
 	tmpfile := f.Name()
-	_, err = f.Write(target)
-	f.Close()
-	if err != nil {
-		return
+	err = writeAndClose(f, target, info.Mode().Perm())
+	if err == nil {
+		err = os.Rename(tmpfile, path)
 	}
-	err = os.Remove(path)
 	if err != nil {
-		return
+		return errors.Join(err, os.Remove(tmpfile))
 	}
-	return os.Rename(tmpfile, path)
+	return nil
+}
+
+// writeAndClose writes formatted source, sets its permissions, and closes f.
+func writeAndClose(f *os.File, target []byte, perm fs.FileMode) error {
+	_, err := f.Write(target)
+	if err == nil {
+		err = f.Chmod(perm)
+	}
+	return errors.Join(err, f.Close())
 }
 
 type walker struct {
@@ -139,8 +159,9 @@ func newWalker() *walker {
 
 func (w *walker) walk(path string, d fs.DirEntry, err error) error {
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-	} else if d.IsDir() {
+		return err
+	}
+	if d.IsDir() {
 		if !walkSubDir && path != rootDir {
 			return filepath.SkipDir
 		}
@@ -156,8 +177,8 @@ func (w *walker) walk(path string, d fs.DirEntry, err error) error {
 			w.dirMap[dir] = fn
 		}
 		smart := *flagSmart
-		mvgo := smart && *flagMoveGo
 		ext := filepath.Ext(path)
+		mvgo := smart && *flagMoveGo && ext == ".go"
 		switch ext {
 		case ".go":
 			ok = mvgo
@@ -171,14 +192,11 @@ func (w *walker) walk(path string, d fs.DirEntry, err error) error {
 			if *flagNotExec {
 				fmt.Println("xgo fmt", path)
 			} else {
-				err = xgofmt(path, fn, smart && (mvgo || ext != ".go"), mvgo)
-				if err != nil {
-					report(err)
-				}
+				return xgofmt(path, fn, smart && (mvgo || ext != ".go"), mvgo)
 			}
 		}
 	}
-	return err
+	return nil
 }
 
 func classesOf(dir string) (_ goxmod.Classes, err error) {
@@ -190,7 +208,7 @@ func classesOf(dir string) (_ goxmod.Classes, err error) {
 }
 
 func report(err error) {
-	fmt.Println(err)
+	fmt.Fprintln(os.Stderr, err)
 	os.Exit(2)
 }
 
@@ -206,7 +224,11 @@ func runCmd(cmd *base.Command, args []string) {
 	if *flagTest {
 		defer func() {
 			if testErrCnt > 0 {
-				fmt.Printf("total %d files are not formatted.\n", testErrCnt)
+				if *flagSmart && *flagMoveGo {
+					fmt.Printf("total %d files need formatting or migration.\n", testErrCnt)
+				} else {
+					fmt.Printf("total %d files are not formatted.\n", testErrCnt)
+				}
 				os.Exit(1)
 			}
 		}()
@@ -220,7 +242,9 @@ func runCmd(cmd *base.Command, args []string) {
 		}
 		procCnt = 0
 		rootDir = path
-		filepath.WalkDir(path, walker.walk)
+		if err := filepath.WalkDir(path, walker.walk); err != nil {
+			report(err)
+		}
 		if procCnt == 0 {
 			fmt.Println("no XGo files in", path)
 		}
